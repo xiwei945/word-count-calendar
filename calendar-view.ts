@@ -177,7 +177,20 @@ export class CalendarView extends ItemView {
         }
         this.selectedCalendarDate = dateStr;
 
-        if (this.currentTab === TabType.CALENDAR) this.render();
+        if (this.currentTab !== TabType.CALENDAR) return;
+
+        if (monthChanged) {
+            this.render();
+            return;
+        }
+
+        const grid = this.contentContainer?.querySelector('.calendar-grid');
+        const selectedDay = grid?.querySelector('.calendar-day.selected');
+        selectedDay?.removeClass('selected');
+
+        const dayEl = grid?.querySelector<HTMLElement>(`.calendar-day[data-date="${dateStr}"]`);
+        dayEl?.addClass('selected');
+        this.updateSelectedDateDetail(dateStr, this.getWordCountForDate(dateStr));
     }
 
     async onClose(): Promise<void> {
