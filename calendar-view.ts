@@ -141,7 +141,43 @@ export class CalendarView extends ItemView {
             viewContent.addClass('word-count-calendar-view-content');
         }
 
+        this.registerEvent(
+            this.app.workspace.on('active-leaf-change', leaf => {
+                this.syncCalendarDateToActiveNote(leaf);
+            })
+        );
+
         this.render();
+    }
+
+    private syncCalendarDateToActiveNote(leaf: WorkspaceLeaf | null): void {
+        if (!(leaf?.view instanceof MarkdownView)) return;
+
+        const dateStr = leaf.view.file?.basename;
+        if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return;
+
+        const [year, month, day] = dateStr.split('-').map(Number);
+        const date = new Date(year, month - 1, day);
+        if (
+            date.getFullYear() !== year ||
+            date.getMonth() !== month - 1 ||
+            date.getDate() !== day
+        ) return;
+
+        const monthChanged =
+            this.currentDate.getFullYear() !== year ||
+            this.currentDate.getMonth() !== month - 1;
+        if (this.selectedCalendarDate === dateStr && !monthChanged) return;
+
+        if (monthChanged) {
+            const currentIndex = this.currentDate.getFullYear() * 12 + this.currentDate.getMonth();
+            const targetIndex = year * 12 + month - 1;
+            this.monthTransitionDirection = targetIndex >= currentIndex ? 'next' : 'previous';
+            this.currentDate = new Date(year, month - 1, 1);
+        }
+        this.selectedCalendarDate = dateStr;
+
+        if (this.currentTab === TabType.CALENDAR) this.render();
     }
 
     async onClose(): Promise<void> {
