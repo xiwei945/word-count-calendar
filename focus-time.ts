@@ -22,6 +22,13 @@ interface FocusEvent {
     durationMs: number;
     finalized: boolean;
     openCount?: number;
+    /**
+     * Time at which this event's filePath was explicitly moved to another
+     * identity (when a path it pointed at was reused by a new file). When the
+     * same event arrives from stale snapshots/backups, the copy with the
+     * highest pathUpdatedAt owns the attribution.
+     */
+    pathUpdatedAt?: number;
 }
 
 interface PathAlias {
@@ -186,7 +193,10 @@ function sanitizeEvent(value: unknown, fallbackId: string): FocusEvent | null {
         endedAt,
         durationMs: raw.durationMs,
         finalized: raw.finalized === true,
-        openCount: isFiniteNonNegative(raw.openCount) ? raw.openCount : undefined
+        openCount: isFiniteNonNegative(raw.openCount) ? raw.openCount : undefined,
+        pathUpdatedAt: isFiniteNonNegative(raw.pathUpdatedAt) && raw.pathUpdatedAt > 0
+            ? raw.pathUpdatedAt
+            : undefined
     };
 }
 
@@ -284,12 +294,24 @@ export function parseFocusData(value: unknown): FocusData | null {
 
 function mergeEvent(base: FocusEvent, incoming: FocusEvent): FocusEvent {
     const later = incoming.endedAt >= base.endedAt ? incoming : base;
+    const basePathUpdatedAt = base.pathUpdatedAt ?? 0;
+    const incomingPathUpdatedAt = incoming.pathUpdatedAt ?? 0;
+    // Duration/finalized state comes from the later checkpoint, but a deliberate
+    // re-attribution must win over stale copies of the same event that still
+    // carry the old path. Without this, merging a backup/conflict snapshot would
+    // silently move the event back to a path that now belongs to a new file.
+    const pathOwner = incomingPathUpdatedAt === basePathUpdatedAt
+        ? later
+        : incomingPathUpdatedAt > basePathUpdatedAt ? incoming : base;
+    const pathUpdatedAt = Math.max(basePathUpdatedAt, incomingPathUpdatedAt);
     return {
         ...later,
+        filePath: pathOwner.filePath,
         durationMs: Math.max(base.durationMs, incoming.durationMs),
         endedAt: Math.max(base.endedAt, incoming.endedAt),
         finalized: base.finalized || incoming.finalized,
-        openCount: Math.max(base.openCount ?? 0, incoming.openCount ?? 0) || undefined
+        openCount: Math.max(base.openCount ?? 0, incoming.openCount ?? 0) || undefined,
+        pathUpdatedAt: pathUpdatedAt > 0 ? pathUpdatedAt : undefined
     };
 }
 
@@ -357,6 +379,53 @@ function resolvePath(aliases: Record<string, PathAlias>, path: string): string {
         current = aliases[current].to;
     }
     return current;
+}
+
+/**
+ * Give `path` a fresh identity for a newly created (or newly renamed-in) file.
+ *
+ * A path can be reused: the note that used to live there was renamed away, so
+ * `pathAliases[path]` still points at the renamed note and old events recorded
+ * under `path` rely on that alias. Simply replacing the alias with a
+ * self-alias (what `handleCreate` used to do) made those old events resolve to
+ * the new file - yesterday's focus time "migrated" to the new note. Dropping
+ * the alias without touching the events has the same problem.
+ *
+ * Instead we freeze the old attribution on the events themselves
+ * (`filePath = oldTarget` plus a `pathUpdatedAt` revision so older
+ * snapshots cannot undo it), redirect every alias that ended at `path` so it
+ * keeps resolving to `oldTarget`, and only then point `path` at itself.
+ *
+ * Returns true when something was changed and needs to be saved.
+ */
+export function claimReusedPath(data: FocusData, path: string, now: number): boolean {
+    const aliases = data.pathAliases;
+    const oldTarget = resolvePath(aliases, path);
+    if (oldTarget === path) return false;
+
+    // Aliases of aliases keep following the old identity.
+    Object.entries(aliases).forEach(([key, alias]) => {
+        if (key !== path && alias.to === path) {
+            aliases[key] = { to: oldTarget, updatedAt: now };
+        }
+    });
+
+    // A deletion tombstone belonged to the old identity; keep it attached there
+    // so it cannot erase events of the new file that later lives at `path`.
+    const tombstone = data.deletedPaths[path];
+    if (tombstone !== undefined) {
+        data.deletedPaths[oldTarget] = Math.max(data.deletedPaths[oldTarget] ?? 0, tombstone);
+        delete data.deletedPaths[path];
+    }
+
+    Object.values(data.events).forEach(event => {
+        if (event.filePath !== path) return;
+        event.filePath = oldTarget;
+        event.pathUpdatedAt = now;
+    });
+
+    aliases[path] = { to: path, updatedAt: now };
+    return true;
 }
 
 export function formatFocusDuration(durationMs: number): string {
@@ -1251,6 +1320,16 @@ export class FocusTimeTracker {
         this.captureNow(true);
         const aliases = this.store.getData().pathAliases;
         const now = Date.now();
+        const newPath = file.path;
+
+        // The destination can be a path that a previous rename left behind as an
+        // alias (e.g. `旧名.md -> 新名.md`). A file arriving at `旧名.md` - even
+        // an untitled note renamed to that title - is a new identity. Freeze the
+        // old history on its current target before linking oldPath to newPath;
+        // otherwise the new note would inherit the renamed note's focus time.
+        if (newPath !== oldPath && !isTransientPath(newPath)) {
+            claimReusedPath(this.store.getData(), newPath, now);
+        }
 
         // Skip alias creation when leaving a transient path (未命名/Untitled). These paths
         // are reused by every new note, so they accumulate orphan events from unrelated
@@ -1259,12 +1338,12 @@ export class FocusTimeTracker {
         const oldBasename = oldFilename.replace(/\.[^.]+$/, '');
         if (!isTransientBasename(oldBasename)) {
             // Create oldPath -> newPath alias to preserve history across renames
-            aliases[oldPath] = { to: file.path, updatedAt: now };
+            aliases[oldPath] = { to: newPath, updatedAt: now };
 
             // Update any aliases pointing to oldPath to point to the new path
             Object.entries(aliases).forEach(([path, alias]) => {
                 if (path !== oldPath && alias.to === oldPath) {
-                    aliases[path] = { to: file.path, updatedAt: now };
+                    aliases[path] = { to: newPath, updatedAt: now };
                 }
             });
         }
@@ -1293,12 +1372,16 @@ export class FocusTimeTracker {
             Object.entries(data.events).forEach(([id, event]) => {
                 if (event.filePath === file.path) delete data.events[id];
             });
-        } else {
-            // A recreated regular path starts a new identity until it is renamed.
-            data.pathAliases[file.path] = { to: file.path, updatedAt: now };
+            void this.store.save();
+            return;
         }
 
-        void this.store.save();
+        // A recreated regular path starts a new identity. If the path still
+        // points at a note that was renamed away, move the old events to that
+        // note's current path first so the new file does not inherit them.
+        if (claimReusedPath(data, file.path, now)) {
+            void this.store.save();
+        }
     }
 
     private handleDelete(file: TFile): void {
